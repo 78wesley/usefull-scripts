@@ -1,224 +1,753 @@
 #!/usr/bin/env python3
+"""Rename and mux MP4 + SRT files into MKV."""
 import argparse
+import codecs
+import json
+import os
+import re
+import shutil
 import subprocess
 import sys
-import re
-import time
-import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-# ---------- COLORS ----------
-G = "\033[1;32m"
-Y = "\033[1;33m"
-R = "\033[1;31m"
-B = "\033[1;34m"
-N = "\033[0m"
+G, Y, R, B, N = "\033[1;32m", "\033[1;33m", "\033[1;31m", "\033[1;34m", "\033[0m"
 
-# ---------- FUNCTIONS ----------
+# Filename tag -> ISO 639-2 code
+LANGUAGES = {
+    "dut": ("nl", "nld", "dut", "dutch", "nederlands"),
+    "eng": ("en", "eng", "english"),
+    "ger": ("de", "deu", "ger", "german"),
+    "fre": ("fr", "fra", "fre", "french"),
+    "spa": ("es", "spa", "spanish"),
+    "ita": ("it", "ita", "italian"),
+    "por": ("pt", "por", "portuguese"),
+    "swe": ("sv", "swe", "swedish"),
+    "nor": ("no", "nor", "norwegian"),
+    "dan": ("da", "dan", "danish"),
+    "pol": ("pl", "pol", "polish"),
+    "tur": ("tr", "tur", "turkish"),
+}
+UNTAGGED_LANG = "eng"  # language of a .srt without a language tag
+LANG_CODES = {alias: code for code, aliases in LANGUAGES.items() for alias in aliases}
+# Filename tag -> mkvpropedit flag
+FLAGS = {
+    "cc": "flag-hearing-impaired",
+    "sdh": "flag-hearing-impaired",
+    "hi": "flag-hearing-impaired",
+    "forced": "flag-forced",
+}
 
-# TODO if subtitle is CC also add the flag for this subtitle track
 
-def run_cmd(cmd, check=True, *args, **kwargs):
-    """Run a shell command safely."""
-    try:
-        subprocess.run(cmd, shell=False, check=check, *args, **kwargs)
-    except FileNotFoundError as e:
-        print(f"{R}✖ Command not found:{N} {e}")
-        if check:
-            sys.exit(1)
-    except subprocess.CalledProcessError as e:
-        print(f"{R}✖ Command failed:{N} {e}")
-        if check:
-            sys.exit(1)
+# ---------- HELPERS ----------
 
-def check_dependency(cmd: list[str]):
-    """Ensure command exists."""
-    found = True
-    for c in cmd:
-        if not shutil.which(c):
-            print(f"{R}✖ Missing dependency:{N} {c}")
-            print(f"    Please install '{c}'.")
-            found = False
-    if not found:
-        print("See https://ffmpeg.org/ or https://mkvtoolnix.download/ for more info.")
+def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
+    """Run a command; raises CalledProcessError on failure."""
+    return subprocess.run(cmd, check=True, **kwargs)
+
+
+def check_dependencies(commands: list[str]):
+    missing = [c for c in commands if not shutil.which(c)]
+    if missing:
+        print(f"{R}✖ Missing dependencies:{N} {', '.join(missing)}")
+        print("See https://ffmpeg.org/ and https://mkvtoolnix.download/")
         sys.exit(1)
 
 
-def validate_mkv(file: Path):
-    """Check if file is a valid MKV."""
-    if not file.exists() or file.suffix.lower() != ".mkv":
+ASSUME_YES = False  # set by --yes, or by answering "a"
+ROOT: Path | None = None  # folder to search including subfolders, set by --recursive
+
+
+def ask(question: str) -> str:
+    try:
+        answer = input(f"  {B}? {question}: {N}").strip().lower()
+    except EOFError:
+        print(f"\n{R}✖ No input available. Use --yes for automation.{N}")
+        sys.exit(1)
+    if answer in ("q", "quit"):
+        sys.exit(0)
+    return answer
+
+
+def confirm(question: str) -> bool:
+    """Ask before changing a file. Enter means no."""
+    global ASSUME_YES
+    while not ASSUME_YES:
+        answer = ask(f"{question} [y]es/[N]o/[a]ll/[q]uit")
+        if answer in ("y", "yes"):
+            return True
+        if answer in ("", "n", "no"):
+            print("  Skipped")
+            return False
+        if answer in ("a", "all"):
+            ASSUME_YES = True
+    return True
+
+
+def approved(question: str, items: list, item_question):
+    """Ask once about a list that was just shown, and yield the items to process.
+
+    item_question(item) is the question for each item after answering "o".
+    """
+    global ASSUME_YES
+    while not ASSUME_YES:
+        answer = ask(f"{question} [y]es/[N]o/[o]ne by one/[q]uit")
+        if answer in ("y", "yes"):
+            break
+        if answer in ("", "n", "no"):
+            print("  Skipped")
+            return
+        if answer in ("a", "all"):
+            ASSUME_YES = True
+        if answer in ("o", "one"):
+            yield from (item for item in items if confirm(item_question(item)))
+            return
+    yield from items
+
+
+def summarize(counts: str, failed: list[Path]):
+    print(f"\n{R if failed else G}{counts}, {len(failed)} failed{N}")
+    for file in failed:
+        print(f"  {R}✖{N} {label(file)}")
+
+
+def list_files(path: Path, suffix: str) -> list[Path]:
+    """Files with this extension (any case). path may be a file or a folder."""
+    candidates = [path] if path.is_file() else path.iterdir()
+    return sorted(
+        f for f in candidates
+        if f.is_file() and f.suffix.lower() == suffix
+        and not f.name.lower().endswith(".part.mkv")
+    )
+
+
+def find_files(path: Path, *suffixes: str) -> list[Path]:
+    """The files to work on: like list_files, plus subfolders with --recursive."""
+    folders = [path]
+    if ROOT and path.is_dir():
+        # os.walk: doesn't follow symlinks, and continues after an unreadable folder
+        folders = sorted(Path(folder) for folder, _, _ in os.walk(path, onerror=lambda e: print(
+            f"{Y}⚠ Can't read folder, skipping:{N} {e.filename}")))
+    return [f for folder in folders for suffix in suffixes for f in list_files(folder, suffix)]
+
+
+def label(file: Path) -> str:
+    """Filename to show, including the subfolder with --recursive."""
+    return str(file.relative_to(ROOT)) if ROOT else file.name
+
+
+def get_new_name(file: Path) -> str:
+    """'[S1.Ep2] Show - Title' -> 'Show - S01E02 - Title'."""
+    m = re.match(r"^\[S(\d+)\.Ep(\d+)\]\s*(.+)$", file.stem, re.IGNORECASE)
+    if not m:
+        return file.stem
+    season, episode, title = int(m[1]), int(m[2]), m[3]
+    show, sep, episode_title = title.partition(" - ")
+    newname = f"{show} - S{season:02d}E{episode:02d}"
+    return f"{newname} - {episode_title}" if sep else newname
+
+
+# ---------- SUBTITLES ----------
+
+def parse_subtitle(srt: Path, stem: str) -> dict | None:
+    """Return language and flags if srt belongs to the video name 'stem'."""
+    name = srt.stem.lower()
+    stem = stem.lower()
+    if name != stem and not name.startswith(stem + "."):
+        return None
+
+    lang, flags = None, set()
+    tags = [t for t in re.split(r"[.\-]", name[len(stem):]) if t]
+    for tag in tags:
+        if tag in LANG_CODES and lang is None:
+            lang = LANG_CODES[tag]
+        elif tag in FLAGS:
+            flags.add(FLAGS[tag])
+        elif not tag.isdigit():
+            return None  # unknown tag: may belong to another video
+
+    return {"path": srt, "lang": lang or UNTAGGED_LANG, "assumed": lang is None, "flags": flags}
+
+
+def find_subtitles(video: Path, preferred: str) -> list[dict]:
+    """All subtitles for a video, preferred language first."""
+    # Not using glob(): it treats [S01.Ep02] as a character class.
+    stems = {video.stem, get_new_name(video)}
+    found = []
+    for srt in list_files(video.parent, ".srt"):
+        for stem in stems:
+            info = parse_subtitle(srt, stem)
+            if info:
+                found.append(info)
+                break
+    # preferred language, then full before forced, then normal before CC/SDH
+    return sorted(found, key=lambda s: (
+        s["lang"] != preferred,
+        "flag-forced" in s["flags"],
+        "flag-hearing-impaired" in s["flags"],
+        s["path"].name.lower(),
+    ))
+
+
+def describe(sub: dict) -> str:
+    notes = [sub["lang"] + (" (assumed)" if sub["assumed"] else "")]
+    notes += sorted(f.removeprefix("flag-") for f in sub["flags"])
+    return f"{sub['path'].name}  [{', '.join(notes)}]"
+
+
+def check_subtitles(path: Path, preferred: str):
+    """Report which subtitle files match which video, and which match nothing."""
+    videos = find_files(path, ".mp4", ".mkv")
+    matched = set()
+
+    for video in videos:
+        print(f"{Y}▶ {label(video)}{N}")
+        subs = find_subtitles(video, preferred)
+        for sub in subs:
+            matched.add(sub["path"])
+            print(f"  {G}✔{N} {describe(sub)}")
+        if not subs:
+            print(f"  {Y}⚠ No subtitle files{N}")
+
+    orphans = [s for s in find_files(path, ".srt") if s not in matched]
+    if orphans and not path.is_file():
+        print(f"\n{R}Subtitle files that match no video:{N}")
+        for srt in orphans:
+            print(f"  - {label(srt)}")
+
+
+def needs_cp1252(srt: Path) -> bool:
+    """True for old Windows-encoded files, which ffmpeg can't read as UTF-8."""
+    data = srt.read_bytes()
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
         return False
-    if not is_valid_mkv(file):
-        print(f"{Y}⚠ Skipping invalid MKV: '{file}'{N}")
+    try:
+        data.decode("utf-8")
+        return False
+    except UnicodeDecodeError:
+        return True
+
+
+# ---------- RENAME ----------
+
+EPISODE_PATTERN = re.compile(
+    r"^(?P<show>.*?)[ ._\-]*(?<![a-z0-9])"
+    r"(?:s(?P<s1>\d{1,2})[ ._]?e(?P<e1>\d{1,3})|(?P<s2>\d{1,2})x(?P<e2>\d{2,3}))"
+    r"(?![a-z0-9])(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+
+
+def split_tags(file: Path) -> tuple[str, str]:
+    """Separate subtitle language/flag tags: 'Name.dut.srt' -> ('Name', '.dut')."""
+    stem, tags = file.stem, ""
+    if file.suffix.lower() == ".srt":
+        while "." in stem:
+            base, _, tag = stem.rpartition(".")
+            if tag.lower() not in LANG_CODES and tag.lower() not in FLAGS:
+                break
+            stem, tags = base, f".{tag}{tags}"
+    return stem, tags
+
+
+# What may be a tag we don't know: '.fi', '.pt-br', '.nl-forced', '.nl.2'
+UNKNOWN_TAG = re.compile(r"\.[^\W\d_]{2,}(?:[-_][a-z0-9]+)*(?:\.\d+)*$", re.IGNORECASE)
+
+
+def loses_tag(file: Path, dropped: str) -> bool:
+    """True (with a warning) if 'dropped', the text a rename removes, may hold a subtitle tag.
+
+    Without its tag the subtitle would be taken for UNTAGGED_LANG.
+    """
+    stem, tags = split_tags(file)
+    m = UNKNOWN_TAG.search(dropped)
+    if file.suffix.lower() != ".srt" or not m:
+        return False
+    if any(tag in LANG_CODES for tag in tags.lower().split(".")):
+        return False  # the language is known and kept
+    videos = [v for ext in (".mp4", ".mkv") for v in list_files(file.parent, ext)]
+    if stem.lower() in (v.stem.lower() for v in videos):
+        return False  # same name as the video: 'BluRay' and the like, not a tag
+    print(f"  {Y}⚠ Unknown subtitle tag '{m[0]}', skipping:{N} {label(file)}")
+    return True
+
+
+def parse_episode(file: Path) -> dict | None:
+    """Split a series filename into its parts. None for movies and unknown names."""
+    stem, tags = split_tags(file)
+    m = re.match(r"^\[S(\d+)\.Ep(\d+)\]\s*(.+)$", stem, re.IGNORECASE)
+    if m:
+        show, _, title = m[3].partition(" - ")
+        season, episode = int(m[1]), int(m[2])
+        rest = show
+    else:
+        m = EPISODE_PATTERN.match(stem)
+        if not m:
+            return None
+        show = m["show"] if " " in m["show"] else re.sub(r"[._]+", " ", m["show"])
+        season, episode = int(m["s1"] or m["s2"]), int(m["e1"] or m["e2"])
+        # only keep a title written as " - Title"; drops things like 1080p.WEB
+        rest = m["rest"]
+        title = rest[3:] if rest.startswith(" - ") else ""
+
+    return {"show": show.strip(" -"), "season": season, "episode": episode,
+            "title": title.strip(), "tags": tags, "dropped": "" if title else rest}
+
+
+# 'S01E02 Title', 'S01E02 - Title' or a copied table row: 'S01E02<tab>Title<tab>...'
+TITLE_LINE = re.compile(r"^\s*S(\d{1,2})E(\d{1,3})(?:\s*[-–:]\s+|\s+)(\S.*)$", re.IGNORECASE)
+# Label that TheTVDB shows behind a title (lowercase, unlike a real title)
+TVDB_LABEL = re.compile(r"\s+(?:mid-?season|season|series) (?:finale|premiere)\s*$")
+
+
+def clean_title(title: str) -> str:
+    """Make a title usable in a filename: 'Part 1: Who?' -> 'Part 1 - Who'."""
+    title = re.sub(r"\s*:\s+", " - ", title)
+    title = re.sub(r"[:/\\|]", "-", title)
+    return " ".join(re.sub(r'[<>"?*]', "", title).split())
+
+
+def read_titles(file: Path) -> dict[tuple[int, int], str]:
+    """Read a text file with 'S01E02 Title' per line. Other lines are ignored."""
+    try:
+        text = file.read_text(encoding="cp1252" if needs_cp1252(file) else "utf-8-sig")
+    except OSError as e:
+        print(f"{R}✖ Can't read the episode titles:{N} {e}")
+        sys.exit(1)
+    except UnicodeError:
+        print(f"{R}✖ Unknown text encoding, save the file as UTF-8:{N} {file}")
+        sys.exit(1)
+
+    titles, ignored = {}, 0
+    for line in filter(str.strip, text.splitlines()):
+        m = TITLE_LINE.match(line)
+        title = clean_title(TVDB_LABEL.sub("", m[3].split("\t")[0])) if m else ""
+        if not title:
+            ignored += 1
+            continue
+        key = int(m[1]), int(m[2])
+        if titles.setdefault(key, title) != title:
+            print(f"{Y}⚠ S{key[0]:02d}E{key[1]:02d} is listed twice, using:{N} {titles[key]}")
+    print(f"{len(titles)} episode title(s) in {file.name}, {ignored} other line(s) ignored")
+    if not titles:
+        print(f"{R}✖ Expected lines like: S01E02 Title{N}")
+        sys.exit(1)
+    return titles
+
+
+def ask_series_name(shows: list[str]) -> str:
+    """Let the user type a series name. Enter keeps the current one."""
+    if ASSUME_YES:
+        return ""
+    current = ", ".join(shows) or "none found"
+    try:
+        return input(f"{B}? Series name (current: {current}) [Enter = keep]: {N}").strip()
+    except EOFError:
+        print(f"\n{R}✖ No input available. Use --yes for automation.{N}")
+        sys.exit(1)
+
+
+MOVIE_PATTERN = re.compile(
+    r"^(?P<title>.+)[ ._(\[]+(?P<year>(?:19|20)\d{2})(?![a-z0-9])", re.IGNORECASE
+)
+
+
+def files_to_rename(path: Path, preferred: str) -> list[Path]:
+    if path.is_file():
+        files = [path] + [s["path"] for s in find_subtitles(path, preferred) if s["path"] != path]
+    else:
+        files = find_files(path, ".mp4", ".mkv", ".srt")
+    return files
+
+
+def movie_rename(path: Path, preferred: str, dry_run: bool) -> tuple[Path, bool]:
+    """'Title.2025.1080p.BluRay...' -> 'Title (2025)'."""
+    renames = []
+    for file in files_to_rename(path, preferred):
+        stem, tags = split_tags(file)
+        m = None if parse_episode(file) else MOVIE_PATTERN.match(stem)
+        if not m:
+            print(f"  {Y}↷ Not a movie with a year, skipping:{N} {label(file)}")
+            continue
+        if loses_tag(file, stem[m.end():]):
+            continue
+        title = m["title"] if " " in m["title"] else re.sub(r"[._]+", " ", m["title"])
+        newname = f"{title.strip(' -')} ({m['year']})"
+        renames.append((file, file.with_name(newname + tags + file.suffix)))
+    return apply_renames(path, renames, dry_run)
+
+
+def series_rename(path: Path, preferred: str, dry_run: bool, name: str,
+                  titles: dict) -> tuple[Path, bool]:
+    """'Show.S01E02...' -> 'Show - S01E02', plus ' - Title' if known."""
+    files = files_to_rename(path, preferred)
+    episodes, untitled = [], set()
+    for file in files:
+        info = parse_episode(file)
+        if not info:
+            print(f"  {Y}↷ Not a series episode, skipping:{N} {label(file)}")
+            continue
+        title = titles.get((info["season"], info["episode"]))
+        if title:
+            info["dropped"] = info["title"] or info["dropped"]  # the old title goes
+            info["title"] = title
+        elif titles:
+            untitled.add(f"S{info['season']:02d}E{info['episode']:02d}")
+        if not loses_tag(file, info["dropped"]):
+            episodes.append((file, info))
+    if untitled:
+        print(f"{Y}⚠ No title in the list for:{N} {', '.join(sorted(untitled))}")
+    if not episodes:
+        print("Nothing to rename")
+        return path, True
+
+    shows = sorted({info["show"] for _, info in episodes if info["show"]})
+    name = name or ask_series_name(shows)
+    if re.search(r'[<>:"/\\|?*]', name):
+        print(f"{R}✖ Invalid characters in series name:{N} {name}")
+        sys.exit(1)
+    if (name or titles) and len({s.lower() for s in shows}) > 1:
+        print(f"{Y}⚠ This folder has several series: {', '.join(shows)}{N}")
+        if ASSUME_YES:
+            print(f"{R}✖ Not giving them all the same name or titles with --yes.{N}")
+            sys.exit(1)
+
+    renames = []
+    for file, info in episodes:
+        show = name or info["show"]
+        if not show:
+            print(f"  {Y}↷ No series name, use --name:{N} {label(file)}")
+            continue
+        newname = f"{show} - S{info['season']:02d}E{info['episode']:02d}"
+        if info["title"]:
+            newname += f" - {info['title']}"
+        renames.append((file, file.with_name(newname + info["tags"] + file.suffix)))
+    return apply_renames(path, renames, dry_run)
+
+
+def apply_renames(path: Path, renames: list, dry_run: bool) -> tuple[Path, bool]:
+    """Preview, confirm and rename. An MKV also gets its new name as title.
+
+    Returns the (possibly new) path, and False if something failed.
+    """
+    plan, targets = [], set()
+    for file, target in renames:
+        if target == file:
+            continue
+        if target.exists() or target in targets:
+            print(f"{R}✖ Skipping, name already taken:{N} {label(file)} → {target.name}")
+            continue
+        targets.add(target)
+        plan.append((file, target))
+
+    if not plan:
+        print("Nothing to rename")
+        return path, True
+
+    for old, new in plan:
+        print(f"  {label(old)}\n    {G}→ {new.name}{N}")
+    what = f"{len(plan)} file(s)"
+    mkvs = sum(new.suffix.lower() == ".mkv" for _, new in plan)
+    set_titles = mkvs and shutil.which("mkvpropedit")
+    if set_titles:
+        what += f" and set {mkvs} MKV title(s)"
+    elif mkvs:
+        print(f"{Y}⚠ mkvpropedit not found: MKV titles will not be changed{N}")
+    if dry_run:
+        print(f"{B}Dry run: would rename {what}{N}")
+        return path, True
+
+    renamed = titled = 0
+    ok = True
+    for old, new in approved(f"Rename {what}?", plan, lambda p: f"Rename to '{p[1].name}'?"):
+        try:
+            old.rename(new)
+        except OSError as e:
+            print(f"  {R}✖ {label(old)}:{N} {e}")
+            ok = False
+            continue
+        renamed += 1
+        if old == path:
+            path = new
+        if set_titles and new.suffix.lower() == ".mkv":
+            if write_title(new, get_new_name(new)):
+                titled += 1
+            else:
+                ok = False
+    if renamed:
+        print(f"{G}✔ Renamed {renamed} file(s), set {titled} MKV title(s){N}")
+    return path, ok
+
+
+# ---------- MKV ----------
+
+def read_mkv(file: Path) -> dict | None:
+    """Container and track info. None if this is not a valid MKV."""
+    try:
+        result = run(["mkvmerge", "-J", str(file)], capture_output=True, text=True)
+        info = json.loads(result.stdout)
+    except (subprocess.CalledProcessError, json.JSONDecodeError):
+        return None
+    return info if info.get("container", {}).get("recognized") else None
+
+
+def read_mkvs(files: list[Path]):
+    """Yield (file, info) in order. Reads several files at a time, for large folders."""
+    with ThreadPoolExecutor(8) as pool:
+        for file, info in zip(files, pool.map(read_mkv, files)):
+            if not info:
+                print(f"{Y}⚠ Skipping invalid MKV: {label(file)}{N}")
+            yield file, info
+
+
+def get_title(info: dict) -> str | None:
+    return info["container"].get("properties", {}).get("title")
+
+
+def edit_mkv(file: Path, title: str, subs: list[dict] = ()):
+    """Set the title and subtitle flags in one mkvpropedit call."""
+    cmd = ["mkvpropedit", str(file), "--edit", "info", "--set", f"title={title}"]
+    for i, sub in enumerate(subs, start=1):
+        cmd += ["--edit", f"track:s{i}", "--set", f"flag-default={int(i == 1)}"]
+        for flag in sorted(sub["flags"]):
+            cmd += ["--set", f"{flag}=1"]
+    run(cmd, stdout=subprocess.DEVNULL)
+
+
+def convert_files(path: Path, preferred: str, overwrite: bool) -> bool:
+    """Show what will be converted, ask once, then convert."""
+    plan, targets = [], set()
+    for video in find_files(path, ".mp4"):
+        out = video.with_name(f"{get_new_name(video)}.mkv")
+        if out in targets:
+            print(f"{R}✖ Skipping, name already taken:{N} {label(video)} → {out.name}")
+            continue
+        if out.exists() and not overwrite:
+            print(f"{B}↷ Output exists, skipping (use --overwrite):{N} {label(video)}")
+            continue
+        targets.add(out)
+        subs = find_subtitles(video, preferred)
+        plan.append((video, out, subs))
+
+        print(f"{Y}▶ {label(video)}{N}")
+        print(f"  {G}→ {out.name}{N}" + (f" {R}(replaces existing file){N}" if out.exists() else ""))
+        for sub in subs:
+            print(f"  Subtitle: {describe(sub)}")
+        if not subs:
+            print(f"  {Y}⚠ No subtitles found{N}")
+
+    if not plan:
+        print("Nothing to convert")
+        return True
+
+    done, failed = 0, []
+    try:
+        for video, out, subs in approved(
+                f"Convert {len(plan)} file(s)?", plan,
+                lambda p: f"{'Overwrite' if p[1].exists() else 'Create'} '{p[1].name}'?"):
+            print(f"{Y}▶ [{done + len(failed) + 1}/{len(plan)}] {label(video)}{N}")
+            if convert_file(video, out, subs):
+                done += 1
+            else:
+                failed.append(video)
+    finally:  # also after quitting halfway
+        summarize(f"{done} converted, {len(plan) - done - len(failed)} skipped", failed)
+    return not failed
+
+
+def convert_file(video: Path, out: Path, subs: list[dict]) -> bool:
+    tmp = out.with_name(f"{out.stem}.part.mkv")
+    cmd = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-stats", "-i", str(video)]
+    for sub in subs:
+        if needs_cp1252(sub["path"]):
+            cmd += ["-sub_charenc", "CP1252"]
+        cmd += ["-i", str(sub["path"])]
+
+    # V = real video only (no cover art); ? = optional
+    cmd += ["-map", "0:V", "-map", "0:a?"]
+    for i in range(1, len(subs) + 1):
+        cmd += ["-map", str(i)]
+    cmd += ["-map", "0:s?", "-c", "copy", "-c:s", "srt"]
+    for i, sub in enumerate(subs):
+        cmd += [f"-metadata:s:s:{i}", f"language={sub['lang']}"]
+    cmd.append(str(tmp))
+
+    try:
+        run(cmd)
+        edit_mkv(tmp, out.stem, subs)
+        tmp.replace(out)  # an existing output is only replaced on success
+    except (subprocess.CalledProcessError, OSError) as e:
+        print(f"  {R}✖ Failed:{N} {e}")
+        return False
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    print(f"  {G}✔ {out.name}{N}")
+    return True
+
+
+def write_title(file: Path, title: str) -> bool:
+    try:
+        edit_mkv(file, title)
+    except subprocess.CalledProcessError as e:
+        print(f"  {R}✖ Failed to set the title of {label(file)}:{N} {e}")
         return False
     return True
 
-def get_episode_info(file: Path):
-    base = file.stem
-    m = re.match(r'^\[S([0-9]+)\.Ep([0-9]+)\]\ (.+)$', base)
-    if m:
-        season = int(m.group(1))
-        episode = int(m.group(2))
-        title = m.group(3)
-        show_name = title.split(" - ")[0]
-        # Extract only the episode title part (after the show name)
-        episode_title = title.split(" - ", 1)[1] if " - " in title else title
-        newbase = f"{show_name} - S{season:02d}E{episode:02d} - {episode_title}"
-        return newbase, base
-    else:
-        return base, base
 
-def find_subtitle(base: Path, sub_lang: str):
-    # language-specific - use string concatenation instead of with_suffix
-    for ext in [f".{sub_lang}.srt", f".{sub_lang}.SRT"]:
-        srt = Path(str(base) + ext)
-        if srt.exists():
-            return srt
-    # fallback any SRT
-    for srt in base.parent.glob(f"{base.name}.*.srt"):
-        return srt
-    for srt in base.parent.glob(f"{base.name}.*.SRT"):
-        return srt
-    return None
+def update_titles(path: Path, only_wrong: bool) -> bool:
+    """Set the MKV titles to the filename: show all changes, ask once, then write.
 
-def is_valid_mkv(file: Path):
+    only_wrong leaves out files that already have the right title.
+    """
+    files = find_files(path, ".mkv")
+    print(f"Reading {len(files)} MKV file(s)")
+    plan, failed = [], []
+    for file, info in read_mkvs(files):
+        if not info:
+            failed.append(file)
+            continue
+        title, current = get_new_name(file), get_title(info)
+        if only_wrong and current == title:
+            continue
+        plan.append((file, title))
+        print(f"  {label(file)}\n    {current or '(no title)'} {G}→ {title}{N}")
+
+    done, invalid = 0, len(failed)
     try:
-        run_cmd(["mkvinfo", str(file)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        if plan:
+            for file, title in approved(f"Set {len(plan)} title(s)?", plan,
+                                        lambda p: f"Set title to '{p[1]}'?"):
+                if write_title(file, title):
+                    done += 1
+                    print(f"  {G}✔{N} {label(file)}")
+                else:
+                    failed.append(file)
+    finally:  # also after quitting halfway
+        skipped = len(plan) - done - (len(failed) - invalid)
+        summarize(f"{len(files)} checked, {done} updated, {skipped} skipped", failed)
+    return not failed
+
+
+def check_title(file: Path, info: dict) -> bool:
+    expected, current = get_new_name(file), get_title(info)
+    if current == expected:
+        print(f"  {G}✔ Title matches{N}")
         return True
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return False
-
-def set_title(file: Path, title: str):
-    if not validate_mkv(file):
-        return
-    try:
-        run_cmd(["mkvpropedit", str(file), "--edit", "info", "--set", f"title={title}"],stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        print(f"{G}✔ Title set{N}")
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        print(f"{R}⚠ Failed to set title for '{file}'{N}")
-
-def information(file: Path):
-    if not validate_mkv(file):
-        return
-
-    shell = subprocess.run(["mkvinfo", str(file)], check=False, stdout=subprocess.PIPE, text=True)
-    output = shell.stdout
-
-    # Extract title
-    title_match = re.search(r'\| \+ Title: (.+)', output)
-    title = title_match.group(1) if title_match else "Unknown"
-
-    # Extract duration
-    duration_match = re.search(r'\| \+ Duration: (.+)', output)
-    duration = duration_match.group(1) if duration_match else "Unknown"
-
-    # Extract tracks
-    tracks = []
-    track_blocks = re.split(r'\| \+ Track', output)[1:]
-    for block in track_blocks:
-        track = {}
-        num_match = re.search(r'\|  \+ Track number: (\d+)', block)
-        track['number'] = int(num_match.group(1)) if num_match else None
-
-        size_match = re.search(r'\|  \+ Segment: size: (\d+)', block)
-        track['size'] = int(size_match.group(1)) if size_match else None
-
-        lang_match = re.search(r'\|  \+ Language: (\w+)', block)
-        track['language'] = lang_match.group(1) if lang_match else 'und'
-
-        type_match = re.search(r'\|  \+ Track type: (\w+)', block)
-        track['type'] = type_match.group(1) if type_match else 'unknown'
-
-        default_match = re.search(r'\|  \+ "Default track" flag: (\d+)', block)
-        track['default'] = default_match.group(1) == '1' if default_match else (track['type'] == 'video')
-
-        tracks.append(track)
-
-    formatted_size_mb = f"{file.stat().st_size / (1024 * 1024):.2f} MB"
-    formatted_size = formatted_size_mb if file.stat().st_size < (1024 * 1024 * 1024) else f"{file.stat().st_size / (1024 * 1024 * 1024):.2f} GB"
-
-    # Print results
-    print(f"  Title: {title}")
-    print(f"  Duration: {duration}")
-    print(f"  Size: {file.stat().st_size} bytes, ({formatted_size_mb}) ({formatted_size})")
-    print(f"  Tracks:")
-    for t in tracks:
-        if t['type'] in ['video', 'audio']:
-            print(f"    - {t['type']} track #{t['number']}, lang={t['language']}, default={t['default']}")
-    print("  Subtitles:")
-    for t in tracks:
-        if t['type'] == 'subtitles':
-            print(f"    - {t['type']} track #{t['number']}, lang={t['language']}, default={t['default']}")
-
-def check_title(file: Path, expected_title: str):
-    if not validate_mkv(file):
-        return
-
-    shell = subprocess.run(["mkvinfo", str(file)], check=False, stdout=subprocess.PIPE, text=True)
-    output = shell.stdout
-    # Extract title
-    current_title = re.search(r'\| \+ Title: (.+)', output).group(1)
-    if current_title == expected_title:
-        print(f"{G}  ✔ Title matches{N}")
-    else:
-        print(f"{R}✖ Title mismatch! Expected: '{expected_title}', Found: '{current_title}'{N}")
+    print(f"  {R}✖ Title mismatch! Expected: '{expected}', found: '{current}'{N}")
+    return False
 
 
-def convert_file(file: Path, sub_lang: str):
-    newbase, base_name = get_episode_info(file)
-    subtitle = find_subtitle(file.with_suffix(""), sub_lang)
-    out = file.parent / f"{newbase}.mkv"
+def show_info(file: Path, info: dict) -> bool:
+    props = info["container"].get("properties", {})
+    seconds = int(props.get("duration", 0) / 1e9)
+    size = file.stat().st_size
+    unit, divisor = ("GB", 1024**3) if size >= 1024**3 else ("MB", 1024**2)
 
-    # Remove existing file
-    if out.exists():
-        out.unlink()
+    print(f"  Title:    {props.get('title', 'Unknown')}")
+    print(f"  Duration: {seconds // 3600:02d}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}")
+    print(f"  Size:     {size / divisor:.2f} {unit} ({size} bytes)")
+    print("  Tracks:")
+    for track in info.get("tracks", []):
+        p = track.get("properties", {})
+        flags = [name for name, key in (
+            ("default", "default_track"),
+            ("forced", "forced_track"),
+            ("hearing-impaired", "flag_hearing_impaired"),
+        ) if p.get(key)]
+        print(f"    - #{p.get('number')} {track['type']:<9} "
+              f"lang={p.get('language', 'und')} {' '.join(flags)}")
+    return True
 
-    print(f"{Y}▶ {base_name}{N}")
-    if subtitle:
-        print(f"  Subtitles : {subtitle}")
-        run_cmd(["ffmpeg", "-loglevel", "error", "-stats", "-i", str(file), "-i", str(subtitle), "-map", "0:v", "-map", "0:a", "-map", "1", "-c", "copy", "-c:s", "srt", str(out)])
-    else:
-        print(f"  {Y}⚠ No subtitles found{N}")
-        run_cmd(["ffmpeg", "-loglevel", "error", "-stats","-i", str(file), "-c", "copy", str(out)])
-
-    # Wait to ensure file is finalized
-    time.sleep(1)
-    set_title(out, newbase)
 
 # ---------- MAIN ----------
-if __name__ == "__main__":
+
+def main():
     parser = argparse.ArgumentParser(description="Media Convert Tool")
     parser.add_argument("--convert", action="store_true", help="Rename + mux mp4 + srt → mkv")
+    parser.add_argument("--movie-rename", action="store_true", help="Bulk rename movies and subtitles")
+    parser.add_argument("--series-rename", action="store_true", help="Bulk rename episodes and subtitles")
+    parser.add_argument("--name", default="", help="With --series-rename: series name to use")
+    parser.add_argument("--episode-titles", type=Path, metavar="FILE",
+                        help="With --series-rename: text file with 'S01E02 Title' per line")
+    parser.add_argument("--dry-run", action="store_true", help="With a rename option: only preview")
     parser.add_argument("--set-title", action="store_true", help="Set MKV title only")
-    parser.add_argument("--check-title", action="store_true", help="Display MKV info")
-    parser.add_argument("--sub-lang", default="nl", help="Subtitle language (default: nl)")
+    parser.add_argument("--fix-title", action="store_true", help="Set MKV title only where it differs from the filename")
+    parser.add_argument("--check-title", action="store_true", help="Compare MKV title with filename")
+    parser.add_argument("--check-subs", action="store_true", help="Check subtitle filenames")
     parser.add_argument("--info", action="store_true", help="Display MKV info")
-    parser.add_argument("path", nargs="?", help="Path to the file or directory")
+    parser.add_argument("--sub-lang", default="nl", help="Preferred subtitle language (default: nl)")
+    parser.add_argument("--overwrite", action="store_true", help="Replace existing MKV output")
+    parser.add_argument("-r", "--recursive", action="store_true", help="Include subfolders")
+    parser.add_argument("-y", "--yes", action="store_true",
+                        help="Don't ask for confirmation (for automation)")
+    parser.add_argument("path", nargs="?", default=".", type=Path, help="File or directory")
     args = parser.parse_args()
 
-    # Check dependencies
-    check_dependency(["ffmpeg", "mkvpropedit", "mkvinfo"])
+    global ASSUME_YES, ROOT
+    ASSUME_YES = args.yes
+    if args.recursive and args.path.is_dir():
+        ROOT = args.path
 
-    if not (args.convert or args.set_title or args.info or args.check_title):
-        print(parser.format_help())
+    actions = (args.movie_rename, args.series_rename, args.convert, args.set_title, args.fix_title,
+               args.check_title, args.check_subs, args.info)
+    if not any(actions):
+        parser.print_help()
         sys.exit(1)
+    if not args.path.exists():
+        parser.error(f"path does not exist: {args.path}")
 
-    path = Path(".") if not args.path else Path(args.path)
+    preferred = LANG_CODES.get(args.sub_lang.lower(), args.sub_lang.lower())
+    LANG_CODES.setdefault(args.sub_lang.lower(), preferred)
+
+    renaming = args.movie_rename or args.series_rename
+    if args.movie_rename and args.series_rename:
+        parser.error("choose --movie-rename or --series-rename, not both")
+    if args.dry_run and (not renaming or args.convert or args.set_title or args.fix_title):
+        parser.error("--dry-run only works with a rename option")
+    if args.name and not args.series_rename:
+        parser.error("--name only works with --series-rename")
+    if args.episode_titles and not args.series_rename:
+        parser.error("--episode-titles only works with --series-rename")
+
+    ok = True
+    if args.movie_rename:
+        args.path, ok = movie_rename(args.path, preferred, args.dry_run)
+    if args.series_rename:
+        titles = read_titles(args.episode_titles) if args.episode_titles else {}
+        args.path, ok = series_rename(args.path, preferred, args.dry_run, args.name.strip(), titles)
+
+    if args.check_subs:
+        check_subtitles(args.path, preferred)
+
+    needed = []
+    if args.convert:
+        needed += ["ffmpeg", "mkvpropedit"]
+    if args.set_title or args.fix_title:
+        needed += ["mkvpropedit", "mkvmerge"]
+    if args.check_title or args.info:
+        needed += ["mkvmerge"]
+    check_dependencies(list(dict.fromkeys(needed)))
 
     if args.convert:
-        for mp4 in path.glob("*.mp4"):
-            convert_file(mp4, args.sub_lang)
-    if args.set_title:
-        for mkv in path.glob("*.mkv"):
-            newbase, _ = get_episode_info(mkv)
-            print(f"{Y}▶ {mkv.name}{N}")
-            set_title(mkv, newbase)
-    if args.info:
-        for mkv in path.glob("*.mkv"):
-            print(f"{Y}▶ {mkv.name}{N}")
-            information(mkv)
-    if args.check_title:
-        for mkv in path.glob("*.mkv"):
-            newbase, _ = get_episode_info(mkv)
-            print(f"{Y}▶ {mkv.name}{N}")
-            check_title(mkv, newbase)
+        ok &= convert_files(args.path, preferred, args.overwrite)
+    # if a single mp4 was converted, there are no mkv files to find below
+    if args.set_title or args.fix_title:
+        ok &= update_titles(args.path, only_wrong=not args.set_title)
+    for enabled, action in ((args.check_title, check_title), (args.info, show_info)):
+        if enabled:
+            for mkv, info in read_mkvs(find_files(args.path, ".mkv")):
+                if not info:
+                    ok = False
+                    continue
+                print(f"{Y}▶ {label(mkv)}{N}")
+                ok &= action(mkv, info)
+
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
